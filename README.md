@@ -13,7 +13,7 @@ AirBridge pairs a **native Windows desktop app (WPF + System Tray)** with an emb
   - Crisp multi-resolution app icon (`16`–`256 px`) across File Explorer, Taskbar, window, and system tray.
   - **Connect phone** sidebar with QR code, copyable pairing link, 6-digit pairing code, one-click **Reset** (disconnects paired phones), and automatic network refresh.
   - **Received from phone** inbox (newest first) with **Open**, **Show in Explorer**, **Delete** (with confirmation), **Open folder**, and clickable tray notifications when files arrive while the window is hidden or unfocused.
-  - **Shared with phone** panel with native **drag-and-drop from File Explorer**, **Add files**, copy progress bar with **Cancel**, **Show in Explorer**, and **Remove**.
+  - **Shared with phone** panel with **zero-copy sharing** (links original PC files directly without duplicating them on disk), native **drag-and-drop from File Explorer**, **Add files**, **Show in Explorer**, missing-file detection, and **Remove** (never deletes your original file).
 - **Phone Web UI** (`frontend/`)
   - Auto-pairs via the QR link (`?token=...`, stripped immediately from the address bar) or by entering the **6-digit pairing code**.
   - **Send to this PC** with dedicated **Browse files** (forces the full file manager on Android) and **Photos & videos** pickers, 3-concurrent upload queue, per-file progress, cancel, retry, clear finished, and client-side size validation.
@@ -62,7 +62,7 @@ AirBridge/
 
 ### Desktop App
 - **Received files from phone:** `<Downloads>\AirBridge` (e.g., `C:\Users\<You>\Downloads\AirBridge` — resolved via the Windows Known Folder API, created automatically if missing or deleted while running).
-- **Internal shared copies & temp staging:** `%LOCALAPPDATA%\AirBridge\Storage\` (`shared\`, `.tmp\`).
+- **Internal shared links, browser-shared copies & temp staging:** `%LOCALAPPDATA%\AirBridge\Storage\` (`shared-links.json`, `shared\`, `.tmp\`).
 - **Logs:** `%LOCALAPPDATA%\AirBridge\Logs\desktop.log` (rotated at 512 KB).
 
 > If Windows Downloads is redirected to a different drive than `%LOCALAPPDATA%`, uploads are automatically staged on the Downloads drive as `.airbridge-*.part` before atomic move so cross-volume transfers succeed.

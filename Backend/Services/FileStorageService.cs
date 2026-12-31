@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text;
+using System.Text.Json;
 using AirBridge.Backend.Models;
 
 namespace AirBridge.Backend.Services;
@@ -27,12 +28,17 @@ public sealed class FileStorageService
         "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     };
 
+    private sealed record LinkedSharedFile(string Id, string FullPath, string Name, DateTime AddedUtc);
+
     private readonly string _sharedDirectory;
     private readonly string _uploadsDirectory;
     private readonly string _stagingDirectory;
+    private readonly string _linksManifestPath;
     private readonly bool _stageUploadsLocally;
     private readonly int _maxFileNameLength;
     private readonly ConcurrentDictionary<string, string> _sharedPathIndex = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _linksGate = new();
+    private readonly Dictionary<string, LinkedSharedFile> _linkedFiles = new(StringComparer.OrdinalIgnoreCase);
 
     public event Action<FileItem>? UploadSaved;
 
@@ -51,6 +57,7 @@ public sealed class FileStorageService
             ? Path.Combine(root, "uploads")
             : configuredUploads;
         _stagingDirectory = Path.Combine(root, ".tmp");
+        _linksManifestPath = Path.Combine(root, "shared-links.json");
         _stageUploadsLocally = !IsSameVolume(_stagingDirectory, _uploadsDirectory);
 
         Directory.CreateDirectory(_sharedDirectory);
@@ -61,44 +68,164 @@ public sealed class FileStorageService
         _maxFileNameLength = Math.Clamp(SafeMaxPathLength - longestBasePath, 32, DefaultMaxFileNameLength);
 
         CleanupStagingDirectory();
+        LoadLinkedFiles();
     }
 
     public IReadOnlyList<FileItem> ListSharedFiles()
     {
+        var entries = new List<(DateTime OrderUtc, FileItem Item)>();
+
         var directory = new DirectoryInfo(_sharedDirectory);
-        if (!directory.Exists)
+        if (directory.Exists)
+        {
+            foreach (var info in directory.EnumerateFiles())
+            {
+                try
+                {
+                    var item = ParseSharedFileInfo(info);
+                    if (item is null) continue;
+
+                    entries.Add((info.LastWriteTimeUtc, item));
+                    _sharedPathIndex[item.Id] = info.FullName;
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or UnauthorizedAccessException or IOException)
+                {
+                    // Skip files removed or inaccessible mid-enumeration.
+                }
+            }
+        }
+        else
         {
             _sharedPathIndex.Clear();
-            return [];
         }
 
-        var entries = new List<(DateTime LastWriteUtc, FileItem Item, string FullName)>();
-        foreach (var info in directory.EnumerateFiles())
+        foreach (var linked in GetLinkedFilesSnapshot())
         {
             try
             {
-                var item = ParseSharedFileInfo(info);
-                if (item is null) continue;
-
-                entries.Add((info.LastWriteTimeUtc, item, info.FullName));
-                _sharedPathIndex[item.Id] = info.FullName;
+                var info = new FileInfo(linked.FullPath);
+                if (!info.Exists) continue;
+                entries.Add((linked.AddedUtc, new FileItem(linked.Id, linked.Name, info.Length)));
             }
             catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or UnauthorizedAccessException or IOException)
             {
-                // Skip files removed or inaccessible mid-enumeration.
+                // Skip unavailable linked files so phones don't see broken links.
             }
         }
 
         return entries
-            .OrderBy(entry => entry.LastWriteUtc)
+            .OrderBy(entry => entry.OrderUtc)
             .ThenBy(entry => entry.Item.Name, StringComparer.OrdinalIgnoreCase)
             .Select(entry => entry.Item)
             .ToList();
     }
 
+    public IReadOnlyList<DesktopSharedFileItem> ListDesktopSharedFiles()
+    {
+        var entries = new List<(DateTime OrderUtc, DesktopSharedFileItem Item)>();
+
+        var directory = new DirectoryInfo(_sharedDirectory);
+        if (directory.Exists)
+        {
+            foreach (var info in directory.EnumerateFiles())
+            {
+                try
+                {
+                    var item = ParseSharedFileInfo(info);
+                    if (item is null) continue;
+
+                    _sharedPathIndex[item.Id] = info.FullName;
+                    entries.Add((
+                        info.LastWriteTimeUtc,
+                        new DesktopSharedFileItem(item.Id, item.Name, item.Size, info.FullName, IsLinked: false, IsMissing: false)));
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or UnauthorizedAccessException or IOException)
+                {
+                    // Skip files removed or inaccessible mid-enumeration.
+                }
+            }
+        }
+        else
+        {
+            _sharedPathIndex.Clear();
+        }
+
+        foreach (var linked in GetLinkedFilesSnapshot())
+        {
+            try
+            {
+                var info = new FileInfo(linked.FullPath);
+                var exists = info.Exists;
+                var size = exists ? info.Length : 0;
+                entries.Add((
+                    linked.AddedUtc,
+                    new DesktopSharedFileItem(linked.Id, linked.Name, size, linked.FullPath, IsLinked: true, IsMissing: !exists)));
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                entries.Add((
+                    linked.AddedUtc,
+                    new DesktopSharedFileItem(linked.Id, linked.Name, 0, linked.FullPath, IsLinked: true, IsMissing: true)));
+            }
+        }
+
+        return entries
+            .OrderBy(entry => entry.OrderUtc)
+            .ThenBy(entry => entry.Item.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(entry => entry.Item)
+            .ToList();
+    }
+
+    public FileItem AddSharedFileLink(string sourcePath)
+    {
+        var fullPath = Path.GetFullPath(sourcePath);
+        var info = new FileInfo(fullPath);
+        if (!info.Exists)
+        {
+            throw new FileNotFoundException("The selected file could not be found.", fullPath);
+        }
+
+        lock (_linksGate)
+        {
+            var existing = _linkedFiles.Values.FirstOrDefault(item =>
+                string.Equals(item.FullPath, fullPath, StringComparison.OrdinalIgnoreCase));
+            if (existing is not null)
+            {
+                return new FileItem(existing.Id, existing.Name, info.Length);
+            }
+
+            var id = Guid.NewGuid().ToString("N");
+            var name = info.Name;
+            var entry = new LinkedSharedFile(id, fullPath, name, DateTime.UtcNow);
+            _linkedFiles[id] = entry;
+            SaveLinkedFilesLocked();
+            return new FileItem(id, name, info.Length);
+        }
+    }
+
     public SharedFileEntry? GetSharedFile(string id)
     {
         if (!Guid.TryParseExact(id, "N", out _)) return null;
+
+        LinkedSharedFile? linked;
+        lock (_linksGate)
+        {
+            _linkedFiles.TryGetValue(id, out linked);
+        }
+
+        if (linked is not null)
+        {
+            try
+            {
+                var info = new FileInfo(linked.FullPath);
+                if (!info.Exists) return null;
+                return new SharedFileEntry(info.FullName, linked.Name, info.Length);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or UnauthorizedAccessException or IOException)
+            {
+                return null;
+            }
+        }
 
         var path = ResolveSharedPath(id);
         if (path is null) return null;
@@ -263,6 +390,15 @@ public sealed class FileStorageService
     public DeleteFileResult DeleteSharedFile(string id)
     {
         if (!Guid.TryParseExact(id, "N", out _)) return DeleteFileResult.NotFound;
+
+        lock (_linksGate)
+        {
+            if (_linkedFiles.Remove(id))
+            {
+                SaveLinkedFilesLocked();
+                return DeleteFileResult.Deleted;
+            }
+        }
 
         var path = ResolveSharedPath(id);
         if (path is null) return DeleteFileResult.NotFound;
@@ -518,6 +654,61 @@ public sealed class FileStorageService
         var secondRoot = Path.GetPathRoot(Path.GetFullPath(secondPath));
         return !string.IsNullOrEmpty(firstRoot)
             && string.Equals(firstRoot, secondRoot, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private List<LinkedSharedFile> GetLinkedFilesSnapshot()
+    {
+        lock (_linksGate)
+        {
+            return [.. _linkedFiles.Values];
+        }
+    }
+
+    private void LoadLinkedFiles()
+    {
+        try
+        {
+            if (!File.Exists(_linksManifestPath)) return;
+            var json = File.ReadAllText(_linksManifestPath);
+            var loaded = JsonSerializer.Deserialize<List<LinkedSharedFile>>(json);
+            if (loaded is null) return;
+
+            lock (_linksGate)
+            {
+                _linkedFiles.Clear();
+                foreach (var item in loaded)
+                {
+                    if (!Guid.TryParseExact(item.Id, "N", out _) ||
+                        string.IsNullOrWhiteSpace(item.FullPath) ||
+                        string.IsNullOrWhiteSpace(item.Name))
+                    {
+                        continue;
+                    }
+
+                    _linkedFiles[item.Id] = item;
+                }
+            }
+        }
+        catch
+        {
+            // Ignore unreadable or corrupted manifest; desktop starts cleanly.
+        }
+    }
+
+    private void SaveLinkedFilesLocked()
+    {
+        var tempPath = CreateTempPath();
+        try
+        {
+            var payload = JsonSerializer.Serialize(_linkedFiles.Values.ToList());
+            File.WriteAllText(tempPath, payload, Encoding.UTF8);
+            File.Move(tempPath, _linksManifestPath, overwrite: true);
+        }
+        catch
+        {
+            TryDeleteFile(tempPath);
+            throw;
+        }
     }
 
     private static void TryDeleteFile(string path)

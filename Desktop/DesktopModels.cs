@@ -13,9 +13,15 @@ internal sealed class FileRowModel
     public string Extension { get; init; } = "FILE";
     public string SizeText { get; init; } = "0 B";
     public string Subtitle { get; init; } = string.Empty;
+    public Brush SubtitleForeground { get; init; } = MutedFg;
+    public bool CanReveal { get; init; } = true;
+    public bool IsMissing { get; init; }
     public Brush BadgeBackground { get; init; } = SlateBg;
     public Brush BadgeBorder { get; init; } = SlateBorder;
     public Brush BadgeForeground { get; init; } = SlateFg;
+
+    private static readonly Brush MutedFg = Freeze(Color.FromRgb(0x56, 0x65, 0x7E));
+    private static readonly Brush MissingFg = Freeze(Color.FromRgb(0xA6, 0x2E, 0x1C));
 
     private static readonly Brush BlueBg = Freeze(Color.FromRgb(0xE9, 0xF0, 0xFA));
     private static readonly Brush BlueBorder = Freeze(Color.FromRgb(0xC6, 0xD8, 0xF1));
@@ -76,10 +82,16 @@ internal sealed class FileRowModel
         };
     }
 
-    public static FileRowModel ForShared(string id, string name, long size, string fullPath)
+    public static FileRowModel ForShared(string id, string name, long size, string fullPath, bool isLinked, bool isMissing)
     {
         var ext = GetExtensionLabel(name);
-        var (bg, border, fg) = GetBadgePalette(ext);
+        var (bg, border, fg) = isMissing ? (RedBg, RedBorder, RedFg) : GetBadgePalette(ext);
+        var subtitle = isMissing
+            ? "Original file moved or deleted"
+            : isLinked
+                ? $"{FormatBytes(size)}  ·  Direct (no copy)"
+                : $"{FormatBytes(size)}  ·  Copied";
+
         return new FileRowModel
         {
             Id = id,
@@ -87,7 +99,10 @@ internal sealed class FileRowModel
             FullPath = fullPath,
             Extension = ext,
             SizeText = FormatBytes(size),
-            Subtitle = FormatBytes(size),
+            Subtitle = subtitle,
+            SubtitleForeground = isMissing ? MissingFg : MutedFg,
+            CanReveal = !isMissing,
+            IsMissing = isMissing,
             BadgeBackground = bg,
             BadgeBorder = border,
             BadgeForeground = fg,

@@ -803,7 +803,6 @@
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
                             <RowDefinition Height="*" />
                         </Grid.RowDefinitions>
 
@@ -819,7 +818,7 @@
                                            FontWeight="Bold"
                                            Foreground="{StaticResource InkBrush}" />
                                 <TextBlock x:Name="SharedSummaryText"
-                                           Text="Drop files here to make them available on your phone."
+                                           Text="Drop files here — shared directly without copying."
                                            Margin="0,2,0,0"
                                            FontSize="12"
                                            Foreground="{StaticResource MutedBrush}" />
@@ -841,65 +840,8 @@
                             </Button>
                         </Grid>
 
-                        <!-- Adding Progress Strip -->
-                        <Border x:Name="AddProgressPanel"
-                                Grid.Row="1"
-                                Visibility="Collapsed"
-                                Background="{StaticResource TintBrush}"
-                                BorderBrush="{StaticResource LineSoftBrush}"
-                                BorderThickness="1"
-                                CornerRadius="7"
-                                Padding="11,8"
-                                Margin="0,0,0,10">
-                            <Grid>
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="Auto" />
-                                    <RowDefinition Height="Auto" />
-                                </Grid.RowDefinitions>
-                                <Grid Grid.Row="0" Margin="0,0,0,5">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock x:Name="AddProgressLabel"
-                                               Grid.Column="0"
-                                               FontSize="12"
-                                               FontWeight="SemiBold"
-                                               Foreground="{StaticResource InkBrush}"
-                                               TextTrimming="CharacterEllipsis" />
-                                    <Button Grid.Column="1"
-                                            Style="{StaticResource GhostLinkButton}"
-                                            Content="Cancel"
-                                            Margin="8,-3,-4,-3"
-                                            Click="CancelAddShared_Click" />
-                                </Grid>
-                                <Grid Grid.Row="1">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="38" />
-                                    </Grid.ColumnDefinitions>
-                                    <ProgressBar x:Name="AddProgressBar"
-                                                 Grid.Column="0"
-                                                 Height="6"
-                                                 Minimum="0"
-                                                 Maximum="100"
-                                                 Foreground="{StaticResource BlueBrush}"
-                                                 Background="{StaticResource BlueTintBrush}"
-                                                 BorderThickness="0"
-                                                 VerticalAlignment="Center" />
-                                    <TextBlock x:Name="AddProgressPercent"
-                                               Grid.Column="1"
-                                               Text="0%"
-                                               HorizontalAlignment="Right"
-                                               FontFamily="Cascadia Mono, Consolas, Courier New"
-                                               FontSize="11"
-                                               Foreground="{StaticResource MutedBrush}" />
-                                </Grid>
-                            </Grid>
-                        </Border>
-
                         <TextBlock x:Name="SharedErrorText"
-                                   Grid.Row="2"
+                                   Grid.Row="1"
                                    Visibility="Collapsed"
                                    Margin="0,0,0,8"
                                    FontSize="12"
@@ -908,7 +850,7 @@
                                    TextWrapping="Wrap" />
 
                         <!-- List or Empty Dropzone -->
-                        <Grid Grid.Row="3">
+                        <Grid Grid.Row="2">
                             <ListBox x:Name="SharedList"
                                      BorderThickness="0"
                                      Background="Transparent"
@@ -975,13 +917,14 @@
                                                 <TextBlock Text="{Binding Subtitle}"
                                                            FontFamily="Cascadia Mono, Consolas, Courier New"
                                                            FontSize="11"
-                                                           Foreground="{StaticResource MutedBrush}"
+                                                           Foreground="{Binding SubtitleForeground}"
                                                            Margin="0,1,0,0" />
                                             </StackPanel>
 
                                             <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                                                 <Button Style="{StaticResource IconActionButton}"
-                                                        ToolTip="Show in Explorer"
+                                                        ToolTip="Show original file in Explorer"
+                                                        IsEnabled="{Binding CanReveal}"
                                                         Margin="0,0,2,0"
                                                         Tag="{Binding}"
                                                         Click="RevealFile_Click">
@@ -992,7 +935,7 @@
                                                           StrokeLineJoin="Round" />
                                                 </Button>
                                                 <Button Style="{StaticResource DangerIconButton}"
-                                                        ToolTip="Stop sharing this file"
+                                                        ToolTip="Stop sharing (original file is kept)"
                                                         Tag="{Binding}"
                                                         Click="RemoveSharedFile_Click">
                                                     <Path Data="M6,6 L18,18 M18,6 L6,18"
@@ -1035,7 +978,7 @@
                                                FontWeight="SemiBold"
                                                Foreground="{StaticResource InkBrush}"
                                                HorizontalAlignment="Center" />
-                                    <TextBlock Text="Or click Add files — they appear right away on your phone."
+                                    <TextBlock Text="Shared directly from disk — instant, no extra copy."
                                                FontSize="12"
                                                Foreground="{StaticResource MutedBrush}"
                                                HorizontalAlignment="Center"

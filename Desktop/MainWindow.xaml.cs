@@ -6,7 +6,6 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
-using AirBridge.Backend;
 using AirBridge.Backend.Services;
 using Brush = System.Windows.Media.Brush;
 using Button = System.Windows.Controls.Button;
@@ -38,7 +37,6 @@ public partial class MainWindow : Window
 
     private readonly DispatcherTimer _networkTimer;
     private readonly DispatcherTimer _copyResetTimer;
-    private CancellationTokenSource? _addCts;
     private string _currentPairingUrl = string.Empty;
     private string _lastQrKey = string.Empty;
 
@@ -72,6 +70,7 @@ public partial class MainWindow : Window
         {
             RefreshConnectionState();
             RefreshReceivedList();
+            RefreshSharedList();
         };
 
         _copyResetTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1800) };
@@ -95,7 +94,6 @@ public partial class MainWindow : Window
     {
         _networkTimer.Stop();
         _copyResetTimer.Stop();
-        _addCts?.Cancel();
         _storage.UploadSaved -= OnUploadSaved;
         _sharedNotifier.Changed -= OnSharedFilesChanged;
         _access.CredentialsRotated -= OnCredentialsRotated;
@@ -214,26 +212,51 @@ public partial class MainWindow : Window
 
     private void RefreshSharedList()
     {
-        var files = _storage.ListSharedFiles();
+        var files = _storage.ListDesktopSharedFiles();
         _sharedItems.Clear();
 
         long totalBytes = 0;
+        var availableCount = 0;
+        var missingCount = 0;
+
         foreach (var file in files)
         {
-            var entry = _storage.GetSharedFile(file.Id);
-            if (entry is null) continue;
-            totalBytes += entry.Size;
-            _sharedItems.Add(FileRowModel.ForShared(file.Id, entry.Name, entry.Size, entry.FullPath));
+            if (file.IsMissing)
+            {
+                missingCount += 1;
+            }
+            else
+            {
+                availableCount += 1;
+                totalBytes += file.Size;
+            }
+
+            _sharedItems.Add(FileRowModel.ForShared(
+                file.Id,
+                file.Name,
+                file.Size,
+                file.FullPath,
+                file.IsLinked,
+                file.IsMissing));
         }
 
         SharedEmptyState.Visibility = _sharedItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         SharedList.Visibility = _sharedItems.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
-        SharedSummaryText.Text = _sharedItems.Count == 0
-            ? "Drop files here to make them available on your phone."
-            : $"{_sharedItems.Count} {(_sharedItems.Count == 1 ? "file" : "files")}  ·  {FileRowModel.FormatBytes(totalBytes)} ready for your phone";
+        if (_sharedItems.Count == 0)
+        {
+            SharedSummaryText.Text = "Drop files here — shared directly without copying.";
+        }
+        else if (missingCount > 0)
+        {
+            SharedSummaryText.Text = $"{availableCount} ready ({FileRowModel.FormatBytes(totalBytes)})  ·  {missingCount} missing";
+        }
+        else
+        {
+            SharedSummaryText.Text = $"{availableCount} {(availableCount == 1 ? "file" : "files")}  ·  {FileRowModel.FormatBytes(totalBytes)} ready for your phone";
+        }
     }
 
-    private async Task AddSharedPathsAsync(string[] paths)
+    private void AddSharedPaths(string[] paths)
     {
         var filePaths = paths.Where(File.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         if (filePaths.Length == 0)
@@ -245,62 +268,22 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (_addCts is not null)
-        {
-            ShowSharedError("Please wait for the current files to finish adding.");
-            return;
-        }
-
         ClearSharedError();
-        var cts = new CancellationTokenSource();
-        _addCts = cts;
-        AddFilesButton.IsEnabled = false;
-        AddProgressPanel.Visibility = Visibility.Visible;
 
         string? firstError = null;
         var addedAny = false;
 
-        try
+        foreach (var path in filePaths)
         {
-            for (var i = 0; i < filePaths.Length; i++)
+            try
             {
-                if (cts.IsCancellationRequested) break;
-
-                var path = filePaths[i];
-                var fileName = Path.GetFileName(path);
-                AddProgressLabel.Text = filePaths.Length > 1
-                    ? $"Adding {fileName} ({i + 1}/{filePaths.Length})"
-                    : $"Adding {fileName}";
-                AddProgressBar.Value = 0;
-                AddProgressPercent.Text = "0%";
-
-                var progress = new Progress<int>(percent =>
-                {
-                    AddProgressBar.Value = percent;
-                    AddProgressPercent.Text = $"{percent}%";
-                });
-
-                try
-                {
-                    await _storage.AddSharedFileFromPathAsync(path, AirBridgeServer.MaxUploadBytes, progress, cts.Token);
-                    addedAny = true;
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    firstError ??= $"Couldn't add {fileName}: {ex.Message}";
-                }
+                _storage.AddSharedFileLink(path);
+                addedAny = true;
             }
-        }
-        finally
-        {
-            _addCts = null;
-            cts.Dispose();
-            AddFilesButton.IsEnabled = true;
-            AddProgressPanel.Visibility = Visibility.Collapsed;
+            catch (Exception ex)
+            {
+                firstError ??= $"Couldn't share {Path.GetFileName(path)}: {ex.Message}";
+            }
         }
 
         if (addedAny)
@@ -442,17 +425,17 @@ public partial class MainWindow : Window
         RefreshReceivedList();
     }
 
-    private async void AddSharedFiles_Click(object sender, RoutedEventArgs e)
+    private void AddSharedFiles_Click(object sender, RoutedEventArgs e)
     {
-        await PromptAddSharedFilesAsync();
+        PromptAddSharedFiles();
     }
 
-    private async void SharedEmptyState_Click(object sender, MouseButtonEventArgs e)
+    private void SharedEmptyState_Click(object sender, MouseButtonEventArgs e)
     {
-        await PromptAddSharedFilesAsync();
+        PromptAddSharedFiles();
     }
 
-    private async Task PromptAddSharedFilesAsync()
+    private void PromptAddSharedFiles()
     {
         var dialog = new OpenFileDialog
         {
@@ -463,13 +446,8 @@ public partial class MainWindow : Window
 
         if (dialog.ShowDialog(this) == true && dialog.FileNames.Length > 0)
         {
-            await AddSharedPathsAsync(dialog.FileNames);
+            AddSharedPaths(dialog.FileNames);
         }
-    }
-
-    private void CancelAddShared_Click(object sender, RoutedEventArgs e)
-    {
-        _addCts?.Cancel();
     }
 
     private void RemoveSharedFile_Click(object sender, RoutedEventArgs e)
@@ -530,7 +508,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void SharedCard_PreviewDrop(object sender, DragEventArgs e)
+    private void SharedCard_PreviewDrop(object sender, DragEventArgs e)
     {
         DropOverlay.Visibility = Visibility.Collapsed;
         if (!IsFileDrop(e)) return;
@@ -538,7 +516,7 @@ public partial class MainWindow : Window
 
         if (e.Data.GetData(DataFormats.FileDrop) is string[] paths)
         {
-            await AddSharedPathsAsync(paths);
+            AddSharedPaths(paths);
         }
     }
 
