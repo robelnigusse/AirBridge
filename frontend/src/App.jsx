@@ -132,8 +132,6 @@ export default function App() {
 
   return (
     <div className="app">
-      <div className="airmail-band" aria-hidden="true" />
-
       <header className="topbar">
         <a className="brand" href="/" aria-label="AirBridge home">
           <Logo size={30} />

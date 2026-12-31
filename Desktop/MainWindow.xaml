@@ -32,34 +32,6 @@
         <SolidColorBrush x:Key="GreenBrush" Color="#1D7A55" />
         <SolidColorBrush x:Key="GreenTintBrush" Color="#E5F3EC" />
 
-        <!-- Airmail diagonal stripe brush -->
-        <DrawingBrush x:Key="AirmailStripeBrush"
-                      TileMode="Tile"
-                      Viewport="0,0,48,8"
-                      ViewportUnits="Absolute"
-                      Viewbox="0,0,48,8"
-                      ViewboxUnits="Absolute">
-            <DrawingBrush.Drawing>
-                <DrawingGroup>
-                    <GeometryDrawing Brush="#FFFFFF">
-                        <GeometryDrawing.Geometry>
-                            <RectangleGeometry Rect="0,0,48,8" />
-                        </GeometryDrawing.Geometry>
-                    </GeometryDrawing>
-                    <GeometryDrawing Brush="#C9402A">
-                        <GeometryDrawing.Geometry>
-                            <PathGeometry Figures="M-4,8 L4,0 L18,0 L10,8 Z M44,8 L52,0 L66,0 L58,8 Z" />
-                        </GeometryDrawing.Geometry>
-                    </GeometryDrawing>
-                    <GeometryDrawing Brush="#2157A6">
-                        <GeometryDrawing.Geometry>
-                            <PathGeometry Figures="M20,8 L28,0 L42,0 L34,8 Z" />
-                        </GeometryDrawing.Geometry>
-                    </GeometryDrawing>
-                </DrawingGroup>
-            </DrawingBrush.Drawing>
-        </DrawingBrush>
-
         <!-- Primary dark button -->
         <Style x:Key="PrimaryButton" TargetType="Button">
             <Setter Property="Background" Value="{StaticResource InkBrush}" />
@@ -293,16 +265,12 @@
 
     <Grid>
         <Grid.RowDefinitions>
-            <RowDefinition Height="5" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <!-- Subtle airmail top accent stripe -->
-        <Rectangle Grid.Row="0" Fill="{StaticResource AirmailStripeBrush}" />
-
         <!-- Top Desktop Header Bar -->
-        <Border Grid.Row="1"
+        <Border Grid.Row="0"
                 Background="{StaticResource SurfaceBrush}"
                 BorderBrush="{StaticResource LineBrush}"
                 BorderThickness="0,0,0,1"
@@ -403,7 +371,7 @@
         </Border>
 
         <!-- Main Desktop Workspace -->
-        <Grid Grid.Row="2" Margin="16">
+        <Grid Grid.Row="1" Margin="16">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="264" />
                 <ColumnDefinition Width="14" />

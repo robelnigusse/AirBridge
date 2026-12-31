@@ -6,6 +6,18 @@ AirBridge pairs a **native Windows desktop app (WPF + System Tray)** with an emb
 
 ---
 
+## Screenshots
+
+### Desktop App (Windows WPF)
+
+![AirBridge Desktop App](docs/screenshots/desktop-app.png)
+
+### Web Interface (Browser / Phone)
+
+![AirBridge Web Interface](docs/screenshots/web-host.png)
+
+---
+
 ## Features
 
 - **Native Windows Desktop App** (`Desktop/`)

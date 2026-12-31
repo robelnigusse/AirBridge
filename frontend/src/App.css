@@ -4,18 +4,6 @@
   flex-direction: column;
 }
 
-.airmail-band {
-  height: 8px;
-  flex: none;
-  background: repeating-linear-gradient(
-    -45deg,
-    var(--red) 0 14px,
-    #ffffff 14px 24px,
-    var(--blue) 24px 38px,
-    #ffffff 38px 48px
-  );
-}
-
 .topbar {
   width: 100%;
   max-width: 1180px;
@@ -165,29 +153,14 @@
 }
 
 .connect {
-  position: relative;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius-panel);
-  padding: 24px 22px 20px;
+  padding: 22px 22px 20px;
   overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: 16px;
-}
-
-.connect::before {
-  content: '';
-  position: absolute;
-  inset: 0 0 auto 0;
-  height: 5px;
-  background: repeating-linear-gradient(
-    -45deg,
-    var(--red) 0 10px,
-    #ffffff 10px 17px,
-    var(--blue) 17px 27px,
-    #ffffff 27px 34px
-  );
 }
 
 .connect-title {
@@ -935,10 +908,6 @@
 }
 
 @media (max-width: 560px) {
-  .airmail-band {
-    height: 6px;
-  }
-
   .topbar {
     padding: 18px 16px 0;
   }
