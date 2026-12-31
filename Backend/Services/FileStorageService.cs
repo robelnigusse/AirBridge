@@ -1,12 +1,24 @@
+using System.Collections.Concurrent;
 using System.Text;
 using AirBridge.Backend.Models;
 
 namespace AirBridge.Backend.Services;
 
+public enum DeleteFileResult
+{
+    Deleted,
+    NotFound,
+    InUse,
+}
+
 public sealed class FileStorageService
 {
     private const string SharedSeparator = "__";
-    private const int MaxFileNameLength = 150;
+    private const string HiddenPartPrefix = ".airbridge-";
+    private const string PartExtension = ".part";
+    private const int DefaultMaxFileNameLength = 150;
+    private const int GuidPrefixLength = 32 + 2; // 32 hex chars + "__"
+    private const int SafeMaxPathLength = 248;
 
     private static readonly HashSet<string> ReservedNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -17,24 +29,70 @@ public sealed class FileStorageService
 
     private readonly string _sharedDirectory;
     private readonly string _uploadsDirectory;
+    private readonly string _stagingDirectory;
+    private readonly bool _stageUploadsLocally;
+    private readonly int _maxFileNameLength;
+    private readonly ConcurrentDictionary<string, string> _sharedPathIndex = new(StringComparer.OrdinalIgnoreCase);
 
-    public FileStorageService(IWebHostEnvironment environment)
+    public event Action<FileItem>? UploadSaved;
+
+    public string UploadsDirectory => _uploadsDirectory;
+
+    public FileStorageService(IWebHostEnvironment environment, IConfiguration configuration)
     {
-        var root = Path.Combine(environment.ContentRootPath, "storage");
+        var configuredRoot = configuration["Storage:Root"];
+        var root = string.IsNullOrWhiteSpace(configuredRoot)
+            ? Path.Combine(environment.ContentRootPath, "storage")
+            : configuredRoot;
+
+        var configuredUploads = configuration["Storage:Uploads"];
         _sharedDirectory = Path.Combine(root, "shared");
-        _uploadsDirectory = Path.Combine(root, "uploads");
+        _uploadsDirectory = string.IsNullOrWhiteSpace(configuredUploads)
+            ? Path.Combine(root, "uploads")
+            : configuredUploads;
+        _stagingDirectory = Path.Combine(root, ".tmp");
+        _stageUploadsLocally = !IsSameVolume(_stagingDirectory, _uploadsDirectory);
+
         Directory.CreateDirectory(_sharedDirectory);
         Directory.CreateDirectory(_uploadsDirectory);
+        Directory.CreateDirectory(_stagingDirectory);
+
+        var longestBasePath = Math.Max(_sharedDirectory.Length + 1 + GuidPrefixLength, _uploadsDirectory.Length + 1 + 10);
+        _maxFileNameLength = Math.Clamp(SafeMaxPathLength - longestBasePath, 32, DefaultMaxFileNameLength);
+
+        CleanupStagingDirectory();
     }
 
     public IReadOnlyList<FileItem> ListSharedFiles()
     {
-        return Directory.EnumerateFiles(_sharedDirectory)
-            .Select(path => new { Path = path, Item = ParseSharedPath(path) })
-            .Where(entry => entry.Item is not null)
-            .OrderBy(entry => File.GetLastWriteTimeUtc(entry.Path))
-            .ThenBy(entry => entry.Item!.Name, StringComparer.OrdinalIgnoreCase)
-            .Select(entry => entry.Item!)
+        var directory = new DirectoryInfo(_sharedDirectory);
+        if (!directory.Exists)
+        {
+            _sharedPathIndex.Clear();
+            return [];
+        }
+
+        var entries = new List<(DateTime LastWriteUtc, FileItem Item, string FullName)>();
+        foreach (var info in directory.EnumerateFiles())
+        {
+            try
+            {
+                var item = ParseSharedFileInfo(info);
+                if (item is null) continue;
+
+                entries.Add((info.LastWriteTimeUtc, item, info.FullName));
+                _sharedPathIndex[item.Id] = info.FullName;
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or UnauthorizedAccessException or IOException)
+            {
+                // Skip files removed or inaccessible mid-enumeration.
+            }
+        }
+
+        return entries
+            .OrderBy(entry => entry.LastWriteUtc)
+            .ThenBy(entry => entry.Item.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(entry => entry.Item)
             .ToList();
     }
 
@@ -42,103 +100,337 @@ public sealed class FileStorageService
     {
         if (!Guid.TryParseExact(id, "N", out _)) return null;
 
-        var path = FindSharedPath(id);
+        var path = ResolveSharedPath(id);
         if (path is null) return null;
 
-        var item = ParseSharedPath(path);
-        if (item is null) return null;
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists)
+            {
+                _sharedPathIndex.TryRemove(id, out _);
+                return null;
+            }
 
-        return new SharedFileEntry(path, item.Name, new FileInfo(path).Length);
+            var item = ParseSharedFileInfo(info);
+            if (item is null) return null;
+
+            return new SharedFileEntry(info.FullName, item.Name, item.Size);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or IOException)
+        {
+            _sharedPathIndex.TryRemove(id, out _);
+            return null;
+        }
+    }
+
+    public IReadOnlyList<ReceivedFileItem> ListUploads()
+    {
+        var directory = new DirectoryInfo(_uploadsDirectory);
+        if (!directory.Exists)
+        {
+            return [];
+        }
+
+        var items = new List<ReceivedFileItem>();
+        foreach (var info in directory.EnumerateFiles())
+        {
+            if (IsUploadTempFile(info.Name)) continue;
+
+            try
+            {
+                items.Add(new ReceivedFileItem(info.Name, info.Length, info.LastWriteTimeUtc, info.FullName));
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or UnauthorizedAccessException or IOException)
+            {
+                // Skip files removed or inaccessible mid-enumeration.
+            }
+        }
+
+        return items
+            .OrderByDescending(item => item.LastWriteUtc)
+            .ThenBy(item => item.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    public DeleteFileResult DeleteUpload(string fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName) || Path.GetFileName(fileName) != fileName)
+        {
+            return DeleteFileResult.NotFound;
+        }
+
+        var uploadsRoot = Path.GetFullPath(_uploadsDirectory)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+        var candidate = Path.GetFullPath(Path.Combine(_uploadsDirectory, fileName));
+        if (!candidate.StartsWith(uploadsRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            return DeleteFileResult.NotFound;
+        }
+
+        try
+        {
+            if (!File.Exists(candidate))
+            {
+                return DeleteFileResult.NotFound;
+            }
+
+            File.Delete(candidate);
+            return DeleteFileResult.Deleted;
+        }
+        catch (FileNotFoundException)
+        {
+            return DeleteFileResult.NotFound;
+        }
+        catch (IOException)
+        {
+            return DeleteFileResult.InUse;
+        }
+    }
+
+    public async Task<FileItem> AddSharedFileFromPathAsync(
+        string sourcePath,
+        long maxBytes,
+        IProgress<int>? progress,
+        CancellationToken cancellationToken)
+    {
+        var info = new FileInfo(sourcePath);
+        if (!info.Exists)
+        {
+            throw new FileNotFoundException("The selected file could not be found.", sourcePath);
+        }
+
+        if (info.Length > maxBytes)
+        {
+            throw new BadHttpRequestException(
+                "Upload exceeds the 2 GB limit.",
+                StatusCodes.Status413PayloadTooLarge);
+        }
+
+        var id = Guid.NewGuid().ToString("N");
+        var safeName = SanitizeFileName(info.Name);
+        var finalPath = Path.Combine(_sharedDirectory, $"{id}{SharedSeparator}{safeName}");
+        var tempPath = CreateTempPath();
+
+        try
+        {
+            await using var source = new FileStream(
+                info.FullName,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite,
+                bufferSize: 81920,
+                useAsync: true);
+
+            var length = await WriteToTempFileAsync(tempPath, source, maxBytes, info.Length, progress, cancellationToken);
+            File.Move(tempPath, finalPath, overwrite: false);
+            _sharedPathIndex[id] = finalPath;
+            return new FileItem(id, safeName, length);
+        }
+        catch
+        {
+            TryDeleteFile(tempPath);
+            throw;
+        }
     }
 
     public async Task<FileItem> AddSharedFileAsync(
         string? originalName,
         Stream content,
+        long maxBytes,
         CancellationToken cancellationToken)
     {
         var id = Guid.NewGuid().ToString("N");
         var safeName = SanitizeFileName(originalName);
-        var path = Path.Combine(_sharedDirectory, $"{id}{SharedSeparator}{safeName}");
+        var finalPath = Path.Combine(_sharedDirectory, $"{id}{SharedSeparator}{safeName}");
+        var tempPath = CreateTempPath();
 
-        await using var destination = new FileStream(
-            path,
-            FileMode.CreateNew,
-            FileAccess.Write,
-            FileShare.None,
-            bufferSize: 81920,
-            useAsync: true);
-        await content.CopyToAsync(destination, cancellationToken);
-
-        return new FileItem(id, safeName, destination.Length);
+        try
+        {
+            var length = await WriteToTempFileAsync(tempPath, content, maxBytes, null, null, cancellationToken);
+            File.Move(tempPath, finalPath, overwrite: false);
+            _sharedPathIndex[id] = finalPath;
+            return new FileItem(id, safeName, length);
+        }
+        catch
+        {
+            TryDeleteFile(tempPath);
+            throw;
+        }
     }
 
-    public bool DeleteSharedFile(string id)
+    public DeleteFileResult DeleteSharedFile(string id)
     {
-        if (!Guid.TryParseExact(id, "N", out _)) return false;
+        if (!Guid.TryParseExact(id, "N", out _)) return DeleteFileResult.NotFound;
 
-        var path = FindSharedPath(id);
-        if (path is null) return false;
+        var path = ResolveSharedPath(id);
+        if (path is null) return DeleteFileResult.NotFound;
 
-        File.Delete(path);
-        return true;
+        try
+        {
+            if (!File.Exists(path))
+            {
+                _sharedPathIndex.TryRemove(id, out _);
+                return DeleteFileResult.NotFound;
+            }
+
+            File.Delete(path);
+            _sharedPathIndex.TryRemove(id, out _);
+            return DeleteFileResult.Deleted;
+        }
+        catch (FileNotFoundException)
+        {
+            _sharedPathIndex.TryRemove(id, out _);
+            return DeleteFileResult.NotFound;
+        }
+        catch (IOException)
+        {
+            return DeleteFileResult.InUse;
+        }
     }
 
     public async Task<FileItem> SaveUploadAsync(
         string? originalName,
         Stream content,
+        long maxBytes,
         CancellationToken cancellationToken)
     {
+        Directory.CreateDirectory(_uploadsDirectory);
         var id = Guid.NewGuid().ToString("N");
         var safeName = SanitizeFileName(originalName);
-        var stem = Path.GetFileNameWithoutExtension(safeName);
-        var extension = Path.GetExtension(safeName);
+        var tempPath = CreateUploadTempPath();
 
-        var attempt = 0;
-        FileStream destination;
-        string? path;
+        try
+        {
+            var length = await WriteToTempFileAsync(tempPath, content, maxBytes, null, null, cancellationToken);
+            var finalPath = MoveToUniquePath(tempPath, _uploadsDirectory, safeName);
+            var saved = new FileItem(id, Path.GetFileName(finalPath), length);
+            UploadSaved?.Invoke(saved);
+            return saved;
+        }
+        catch
+        {
+            TryDeleteFile(tempPath);
+            throw;
+        }
+    }
+
+    private string CreateTempPath()
+    {
+        Directory.CreateDirectory(_stagingDirectory);
+        return Path.Combine(_stagingDirectory, $"{Guid.NewGuid():N}{PartExtension}");
+    }
+
+    private string CreateUploadTempPath()
+    {
+        if (!_stageUploadsLocally)
+        {
+            return CreateTempPath();
+        }
+
+        return Path.Combine(_uploadsDirectory, $"{HiddenPartPrefix}{Guid.NewGuid():N}{PartExtension}");
+    }
+
+    private static async Task<long> WriteToTempFileAsync(
+        string tempPath,
+        Stream content,
+        long maxBytes,
+        long? expectedLength,
+        IProgress<int>? progress,
+        CancellationToken cancellationToken)
+    {
+        await using var destination = new FileStream(
+            tempPath,
+            FileMode.CreateNew,
+            FileAccess.Write,
+            FileShare.None,
+            bufferSize: 81920,
+            useAsync: true);
+
+        var buffer = new byte[81920];
+        long totalBytes = 0;
+        var lastPercent = -1;
 
         while (true)
         {
+            var read = await content.ReadAsync(buffer, cancellationToken);
+            if (read == 0) break;
+
+            totalBytes += read;
+            if (totalBytes > maxBytes)
+            {
+                throw new BadHttpRequestException(
+                    "Upload exceeds the 2 GB limit.",
+                    StatusCodes.Status413PayloadTooLarge);
+            }
+
+            await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+
+            if (progress is not null && expectedLength is > 0)
+            {
+                var percent = (int)Math.Min(100, (totalBytes * 100) / expectedLength.Value);
+                if (percent != lastPercent)
+                {
+                    lastPercent = percent;
+                    progress.Report(percent);
+                }
+            }
+        }
+
+        await destination.FlushAsync(cancellationToken);
+        if (progress is not null && lastPercent < 100)
+        {
+            progress.Report(100);
+        }
+
+        return totalBytes;
+    }
+
+    private static string MoveToUniquePath(string tempPath, string targetDirectory, string safeName)
+    {
+        var stem = Path.GetFileNameWithoutExtension(safeName);
+        var extension = Path.GetExtension(safeName);
+
+        for (var attempt = 0; ; attempt++)
+        {
             var candidateName = attempt == 0 ? safeName : $"{stem} ({attempt}){extension}";
-            path = Path.Combine(_uploadsDirectory, candidateName);
+            var finalPath = Path.Combine(targetDirectory, candidateName);
             try
             {
-                destination = new FileStream(
-                    path,
-                    FileMode.CreateNew,
-                    FileAccess.Write,
-                    FileShare.None,
-                    bufferSize: 81920,
-                    useAsync: true);
-                break;
+                File.Move(tempPath, finalPath, overwrite: false);
+                return finalPath;
             }
-            catch (IOException) when (File.Exists(path))
+            catch (IOException) when (File.Exists(finalPath))
             {
-                attempt++;
+                // Pick the next numeric suffix if another upload claimed the name concurrently.
             }
         }
+    }
 
-        await using (destination)
+    private string? ResolveSharedPath(string id)
+    {
+        if (_sharedPathIndex.TryGetValue(id, out var cached))
         {
-            await content.CopyToAsync(destination, cancellationToken);
-            return new FileItem(id, Path.GetFileName(path), destination.Length);
+            if (File.Exists(cached)) return cached;
+            _sharedPathIndex.TryRemove(id, out _);
         }
-    }
 
-    private string? FindSharedPath(string id)
-    {
         var prefix = $"{id}{SharedSeparator}";
-        return Directory.EnumerateFiles(_sharedDirectory)
-            .FirstOrDefault(path =>
-            {
-                var fileName = Path.GetFileName(path);
-                return fileName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
-            });
+        var found = Directory.EnumerateFiles(_sharedDirectory)
+            .FirstOrDefault(path => Path.GetFileName(path).StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+
+        if (found is not null)
+        {
+            _sharedPathIndex[id] = found;
+        }
+
+        return found;
     }
 
-    private static FileItem? ParseSharedPath(string path)
+    private static FileItem? ParseSharedFileInfo(FileInfo info)
     {
-        var fileName = Path.GetFileName(path);
+        var fileName = info.Name;
         var separatorIndex = fileName.IndexOf(SharedSeparator, StringComparison.Ordinal);
         if (separatorIndex <= 0) return null;
 
@@ -148,10 +440,10 @@ public sealed class FileStorageService
         var name = fileName[(separatorIndex + SharedSeparator.Length)..];
         if (name.Length == 0) return null;
 
-        return new FileItem(id, name, new FileInfo(path).Length);
+        return new FileItem(id, name, info.Length);
     }
 
-    private static string SanitizeFileName(string? fileName)
+    private string SanitizeFileName(string? fileName)
     {
         var name = Path.GetFileName(fileName ?? string.Empty).Trim();
         var invalidChars = Path.GetInvalidFileNameChars();
@@ -165,17 +457,81 @@ public sealed class FileStorageService
         name = builder.ToString().Trim().TrimEnd('.', ' ');
         if (name.Length == 0) return "file";
 
-        var stem = Path.GetFileNameWithoutExtension(name);
-        if (ReservedNames.Contains(stem)) name = $"_{name}";
+        // Check the segment before the first dot to catch names like "CON.foo.bar".
+        var firstDot = name.IndexOf('.');
+        var baseSegment = (firstDot >= 0 ? name[..firstDot] : name).TrimEnd(' ');
+        if (ReservedNames.Contains(baseSegment))
+        {
+            name = $"_{name}";
+        }
 
-        if (name.Length > MaxFileNameLength)
+        if (name.Length > _maxFileNameLength)
         {
             var extension = Path.GetExtension(name);
             if (extension.Length > 16) extension = string.Empty;
-            var maxStemLength = MaxFileNameLength - extension.Length;
+            var maxStemLength = Math.Max(1, _maxFileNameLength - extension.Length);
             name = name[..maxStemLength].TrimEnd('.', ' ') + extension;
         }
 
         return name.Length == 0 ? "file" : name;
+    }
+
+    private void CleanupStagingDirectory()
+    {
+        try
+        {
+            foreach (var stale in Directory.EnumerateFiles(_stagingDirectory))
+            {
+                TryDeleteFile(stale);
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup of abandoned temp files from previous runs.
+        }
+
+        if (_stageUploadsLocally)
+        {
+            try
+            {
+                foreach (var stale in Directory.EnumerateFiles(_uploadsDirectory, $"{HiddenPartPrefix}*{PartExtension}"))
+                {
+                    TryDeleteFile(stale);
+                }
+            }
+            catch
+            {
+                // Best-effort cleanup.
+            }
+        }
+    }
+
+    private static bool IsUploadTempFile(string name)
+    {
+        return name.StartsWith(HiddenPartPrefix, StringComparison.OrdinalIgnoreCase)
+            && name.EndsWith(PartExtension, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsSameVolume(string firstPath, string secondPath)
+    {
+        var firstRoot = Path.GetPathRoot(Path.GetFullPath(firstPath));
+        var secondRoot = Path.GetPathRoot(Path.GetFullPath(secondPath));
+        return !string.IsNullOrEmpty(firstRoot)
+            && string.Equals(firstRoot, secondRoot, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup.
+        }
     }
 }

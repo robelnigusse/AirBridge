@@ -41,6 +41,25 @@ Backend/storage/
 Backend/wwwroot/
 
 # ------------------------------------------------------------
+# Desktop (WinForms + WebView2 host)
+# ------------------------------------------------------------
+
+# Build output
+Desktop/bin/
+Desktop/obj/
+Desktop/out/
+Desktop/publish/
+Desktop/TestResults/
+
+# Rider / Visual Studio / VS Code
+Desktop/.vs/
+Desktop/.idea/
+Desktop/.vscode/*
+!Desktop/.vscode/extensions.json
+Desktop/*.user
+Desktop/*.suo
+
+# ------------------------------------------------------------
 # Frontend (React + Vite)
 # ------------------------------------------------------------
 

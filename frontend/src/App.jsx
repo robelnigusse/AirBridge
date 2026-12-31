@@ -1,38 +1,96 @@
-import { useEffect, useState } from 'react'
-import { fetchConnectionInfo } from './api'
+import { useCallback, useEffect, useState } from 'react'
+import {
+  DEFAULT_MAX_UPLOAD_BYTES,
+  fetchConnectionInfo,
+  pairWithToken,
+} from './api'
 import { ConnectCard } from './components/ConnectCard'
 import { FilesPanel } from './components/FilesPanel'
 import { Icon } from './components/Icon'
 import { Logo } from './components/Logo'
+import { PairingCard } from './components/PairingCard'
 import { SendPanel } from './components/SendPanel'
 import './App.css'
 
-const isHost = ['localhost', '127.0.0.1', '::1'].includes(
-  window.location.hostname,
-)
+const INITIAL_CONNECTION = {
+  status: 'loading',
+  isHost: false,
+  authenticated: false,
+  hasNetwork: false,
+  ipAddress: '',
+  url: '',
+  pairingUrl: '',
+  pin: '',
+  maxUploadBytes: DEFAULT_MAX_UPLOAD_BYTES,
+}
 
 export default function App() {
-  const [connection, setConnection] = useState({
-    status: 'loading',
-    ipAddress: '',
-    url: '',
-  })
+  const [connection, setConnection] = useState(INITIAL_CONNECTION)
+  const [pairError, setPairError] = useState('')
+
+  const loadConnection = useCallback(async ({ showLoading = false } = {}) => {
+    if (showLoading) {
+      setConnection((current) => ({ ...current, status: 'loading' }))
+    }
+    try {
+      const info = await fetchConnectionInfo()
+      setConnection({ status: 'ready', ...info })
+    } catch {
+      setConnection((current) => ({
+        ...current,
+        status: 'error',
+        hasNetwork: false,
+        ipAddress: '',
+        url: '',
+        pairingUrl: '',
+        pin: '',
+      }))
+    }
+  }, [])
 
   useEffect(() => {
     let active = true
-    fetchConnectionInfo()
-      .then((info) => {
-        if (active) setConnection({ status: 'ready', ...info })
-      })
-      .catch(() => {
-        if (active) {
-          setConnection({ status: 'error', ipAddress: '', url: '' })
+
+    async function bootstrap() {
+      const params = new URLSearchParams(window.location.search)
+      const token = params.get('token')
+      if (token) {
+        params.delete('token')
+        const query = params.toString()
+        const cleanUrl = `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`
+        window.history.replaceState({}, '', cleanUrl)
+
+        try {
+          await pairWithToken(token)
+        } catch (err) {
+          if (active) {
+            setPairError(
+              err?.message ||
+                'That pairing link expired or is invalid. Enter the 6-digit code shown on the PC.',
+            )
+          }
         }
-      })
+      }
+
+      if (active) {
+        await loadConnection({ showLoading: false })
+      }
+    }
+
+    bootstrap()
     return () => {
       active = false
     }
-  }, [])
+  }, [loadConnection])
+
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        loadConnection({ showLoading: false })
+      }
+    }, 10000)
+    return () => window.clearInterval(interval)
+  }, [loadConnection])
 
   useEffect(() => {
     function blockFileNavigation(event) {
@@ -45,6 +103,32 @@ export default function App() {
       window.removeEventListener('drop', blockFileNavigation)
     }
   }, [])
+
+  const handleUnauthorized = useCallback(() => {
+    setPairError('Session expired. Enter the pairing code shown on the PC.')
+    loadConnection({ showLoading: false })
+  }, [loadConnection])
+
+  const handlePaired = useCallback(() => {
+    setPairError('')
+    loadConnection({ showLoading: true })
+  }, [loadConnection])
+
+  const handleRotated = useCallback((next) => {
+    setConnection((current) => ({
+      ...current,
+      hasNetwork: Boolean(next.hasNetwork),
+      ipAddress: next.ipAddress ?? current.ipAddress,
+      url: next.url ?? current.url,
+      pairingUrl: next.pairingUrl ?? current.pairingUrl,
+      pin: next.pin ?? current.pin,
+    }))
+  }, [])
+
+  const isHost = connection.isHost
+  const needsPairing = connection.status === 'ready' && !connection.authenticated
+  const showWorkbench =
+    connection.status === 'ready' && connection.authenticated
 
   return (
     <div className="app">
@@ -59,7 +143,7 @@ export default function App() {
       </header>
 
       <main className="main">
-        <section className="intro">
+        <section className={isHost || !showWorkbench ? 'intro' : 'intro is-compact'}>
           <div className="intro-copy">
             <h1 className="headline">Files across the room.</h1>
             <p className="lede">
@@ -77,27 +161,64 @@ export default function App() {
               </li>
             </ul>
           </div>
-          <ConnectCard connection={connection} />
+          {(isHost || connection.status !== 'ready') && (
+            <ConnectCard
+              connection={connection}
+              onRetry={() => loadConnection({ showLoading: true })}
+              onRotated={handleRotated}
+            />
+          )}
         </section>
 
-        <div className="workbench">
-          <SendPanel />
-          <FilesPanel isHost={isHost} />
-        </div>
+        {needsPairing && (
+          <PairingCard initialError={pairError} onPaired={handlePaired} />
+        )}
+
+        {showWorkbench && (
+          <div className="workbench">
+            <SendPanel
+              maxUploadBytes={connection.maxUploadBytes}
+              onUnauthorized={handleUnauthorized}
+            />
+            <FilesPanel
+              isHost={isHost}
+              maxUploadBytes={connection.maxUploadBytes}
+              onUnauthorized={handleUnauthorized}
+            />
+          </div>
+        )}
       </main>
     </div>
   )
 }
 
 function ConnectionChip({ connection }) {
-  if (connection.status === 'ready') {
+  if (connection.status === 'ready' && connection.authenticated) {
+    if (connection.hasNetwork) {
+      return (
+        <div className="status-chip is-online" role="status">
+          <span className="status-dot" aria-hidden="true" />
+          <span className="status-text">Online</span>
+          {connection.ipAddress && (
+            <span className="status-ip">{connection.ipAddress}</span>
+          )}
+        </div>
+      )
+    }
+
     return (
-      <div className="status-chip is-online" role="status">
+      <div className="status-chip is-offline" role="status">
         <span className="status-dot" aria-hidden="true" />
-        <span className="status-text">On Wi-Fi</span>
-        {connection.ipAddress && (
-          <span className="status-ip">{connection.ipAddress}</span>
-        )}
+        <span className="status-text">No local network</span>
+      </div>
+    )
+  }
+
+  if (connection.status === 'ready' && !connection.authenticated) {
+    return (
+      <div className="status-chip" role="status">
+        <span className="status-dot" aria-hidden="true" />
+        <span className="status-text">Pairing required</span>
       </div>
     )
   }

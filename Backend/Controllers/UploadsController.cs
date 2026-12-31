@@ -9,27 +9,32 @@ namespace AirBridge.Backend.Controllers;
 public class UploadsController : ControllerBase
 {
     private readonly FileStorageService _storage;
+    private readonly AccessControlService _access;
 
-    public UploadsController(FileStorageService storage)
+    public UploadsController(FileStorageService storage, AccessControlService access)
     {
         _storage = storage;
+        _access = access;
     }
 
     [HttpPost]
-    public async Task<ActionResult<IReadOnlyList<FileItem>>> UploadFiles(
-        [FromForm] List<IFormFile> files,
-        CancellationToken cancellationToken)
+    [DisableFormValueModelBinding]
+    public async Task<ActionResult<IReadOnlyList<FileItem>>> UploadFiles(CancellationToken cancellationToken)
     {
-        if (files is null || files.Count == 0)
+        if (!_access.IsAuthenticatedClient(HttpContext))
         {
-            return BadRequest(new { message = "No files were provided." });
+            return Unauthorized(new { message = "Pair this device with the PC to send files." });
         }
 
-        var saved = new List<FileItem>(files.Count);
-        foreach (var file in files)
+        var saved = await MultipartUploadHelper.ReadFilesAsync(
+            Request,
+            AirBridgeServer.MaxUploadBytes,
+            (fileName, stream, maxBytes, ct) => _storage.SaveUploadAsync(fileName, stream, maxBytes, ct),
+            cancellationToken);
+
+        if (saved.Count == 0)
         {
-            await using var stream = file.OpenReadStream();
-            saved.Add(await _storage.SaveUploadAsync(file.FileName, stream, cancellationToken));
+            return BadRequest(new { message = "No files were provided." });
         }
 
         return Created("/api/uploads", saved);
