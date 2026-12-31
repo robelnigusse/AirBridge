@@ -36,6 +36,10 @@ project.fragment.lock.json
 Backend/appsettings.Local.json
 Backend/appsettings.*.Local.json
 
+# Runtime storage and built frontend served by the backend
+Backend/storage/
+Backend/wwwroot/
+
 # ------------------------------------------------------------
 # Frontend (React + Vite)
 # ------------------------------------------------------------

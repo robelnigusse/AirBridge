@@ -1,122 +1,120 @@
-import { useState } from 'react'
-import heroImg from './assets/hero.png'
-import reactLogo from './assets/react.svg'
-import viteLogo from './assets/vite.svg'
+import { useEffect, useState } from 'react'
+import { fetchConnectionInfo } from './api'
+import { ConnectCard } from './components/ConnectCard'
+import { FilesPanel } from './components/FilesPanel'
+import { Icon } from './components/Icon'
+import { Logo } from './components/Logo'
+import { SendPanel } from './components/SendPanel'
 import './App.css'
 
-function App() {
-  const [count, setCount] = useState(0)
+const isHost = ['localhost', '127.0.0.1', '::1'].includes(
+  window.location.hostname,
+)
+
+export default function App() {
+  const [connection, setConnection] = useState({
+    status: 'loading',
+    ipAddress: '',
+    url: '',
+  })
+
+  useEffect(() => {
+    let active = true
+    fetchConnectionInfo()
+      .then((info) => {
+        if (active) setConnection({ status: 'ready', ...info })
+      })
+      .catch(() => {
+        if (active) {
+          setConnection({ status: 'error', ipAddress: '', url: '' })
+        }
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  useEffect(() => {
+    function blockFileNavigation(event) {
+      event.preventDefault()
+    }
+    window.addEventListener('dragover', blockFileNavigation)
+    window.addEventListener('drop', blockFileNavigation)
+    return () => {
+      window.removeEventListener('dragover', blockFileNavigation)
+      window.removeEventListener('drop', blockFileNavigation)
+    }
+  }, [])
 
   return (
-    <>
-      <section id="center">
-        <div className="hero">
-          <img src={heroImg} className="base" width="170" height="179" alt="" />
-          <img src={reactLogo} className="framework" alt="React logo" />
-          <img src={viteLogo} className="vite" alt="Vite logo" />
-        </div>
-        <div>
-          <h1>Get started</h1>
-          <p>
-            Edit <code>src/App.jsx</code> and save to test <code>HMR</code>
-          </p>
-        </div>
-        <button
-          type="button"
-          className="counter"
-          onClick={() => setCount((count) => count + 1)}
-        >
-          Count is {count}
-        </button>
-      </section>
+    <div className="app">
+      <div className="airmail-band" aria-hidden="true" />
 
-      <div className="ticks"></div>
+      <header className="topbar">
+        <a className="brand" href="/" aria-label="AirBridge home">
+          <Logo size={30} />
+          <span className="brand-name">AirBridge</span>
+        </a>
+        <ConnectionChip connection={connection} />
+      </header>
 
-      <section id="next-steps">
-        <div id="docs">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#documentation-icon"></use>
-          </svg>
-          <h2>Documentation</h2>
-          <p>Your questions, answered</p>
-          <ul>
-            <li>
-              <a href="https://vite.dev/" target="_blank">
-                <img className="logo" src={viteLogo} alt="" />
-                Explore Vite
-              </a>
-            </li>
-            <li>
-              <a href="https://react.dev/" target="_blank">
-                <img className="button-icon" src={reactLogo} alt="" />
-                Learn more
-              </a>
-            </li>
-          </ul>
-        </div>
-        <div id="social">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#social-icon"></use>
-          </svg>
-          <h2>Connect with us</h2>
-          <p>Join the Vite community</p>
-          <ul>
-            <li>
-              <a href="https://github.com/vitejs/vite" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#github-icon"></use>
-                </svg>
-                GitHub
-              </a>
-            </li>
-            <li>
-              <a href="https://chat.vite.dev/" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#discord-icon"></use>
-                </svg>
-                Discord
-              </a>
-            </li>
-            <li>
-              <a href="https://x.com/vite_js" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#x-icon"></use>
-                </svg>
-                X.com
-              </a>
-            </li>
-            <li>
-              <a href="https://bsky.app/profile/vite.dev" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#bluesky-icon"></use>
-                </svg>
-                Bluesky
-              </a>
-            </li>
-          </ul>
-        </div>
-      </section>
+      <main className="main">
+        <section className="intro">
+          <div className="intro-copy">
+            <h1 className="headline">Files across the room.</h1>
+            <p className="lede">
+              Send files from your phone to this PC, and pick up whatever this
+              PC shares. Everything stays on your own Wi-Fi.
+            </p>
+            <ul className="facts">
+              <li>
+                <Icon name="shield" size={17} />
+                <span>Local network only</span>
+              </li>
+              <li>
+                <Icon name="phone" size={17} />
+                <span>No app on your phone</span>
+              </li>
+            </ul>
+          </div>
+          <ConnectCard connection={connection} />
+        </section>
 
-      <div className="ticks"></div>
-      <section id="spacer"></section>
-    </>
+        <div className="workbench">
+          <SendPanel />
+          <FilesPanel isHost={isHost} />
+        </div>
+      </main>
+    </div>
   )
 }
 
-export default App
+function ConnectionChip({ connection }) {
+  if (connection.status === 'ready') {
+    return (
+      <div className="status-chip is-online" role="status">
+        <span className="status-dot" aria-hidden="true" />
+        <span className="status-text">On Wi-Fi</span>
+        {connection.ipAddress && (
+          <span className="status-ip">{connection.ipAddress}</span>
+        )}
+      </div>
+    )
+  }
+
+  if (connection.status === 'loading') {
+    return (
+      <div className="status-chip" role="status">
+        <span className="status-dot is-loading" aria-hidden="true" />
+        <span className="status-text">Locating host…</span>
+      </div>
+    )
+  }
+
+  return (
+    <div className="status-chip is-offline" role="status">
+      <span className="status-dot" aria-hidden="true" />
+      <span className="status-text">Host offline</span>
+    </div>
+  )
+}
