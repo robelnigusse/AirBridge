@@ -82,15 +82,33 @@ internal sealed class FileRowModel
         };
     }
 
-    public static FileRowModel ForShared(string id, string name, long size, string fullPath, bool isLinked, bool isMissing)
+    public static FileRowModel ForShared(
+        string id,
+        string name,
+        long size,
+        string fullPath,
+        bool isLinked,
+        bool isMissing,
+        bool isTargeted = false,
+        string targetLabel = "")
     {
         var ext = GetExtensionLabel(name);
         var (bg, border, fg) = isMissing ? (RedBg, RedBorder, RedFg) : GetBadgePalette(ext);
-        var subtitle = isMissing
-            ? "Original file moved or deleted"
-            : isLinked
-                ? $"{FormatBytes(size)}  ·  Direct (no copy)"
-                : $"{FormatBytes(size)}  ·  Copied";
+        string subtitle;
+        if (isMissing)
+        {
+            subtitle = "Original file moved or deleted";
+        }
+        else if (isLinked)
+        {
+            subtitle = isTargeted && !string.IsNullOrWhiteSpace(targetLabel)
+                ? $"{FormatBytes(size)}  ·  Direct  ·  {targetLabel}"
+                : $"{FormatBytes(size)}  ·  Direct (no copy)";
+        }
+        else
+        {
+            subtitle = $"{FormatBytes(size)}  ·  Copied";
+        }
 
         return new FileRowModel
         {
@@ -149,6 +167,48 @@ internal sealed class FileRowModel
         if (local.Date == DateTime.Today) return $"Today {local:HH:mm}";
         if (local.Date == DateTime.Today.AddDays(-1)) return $"Yesterday {local:HH:mm}";
         return local.Year == DateTime.Today.Year ? local.ToString("MMM d") : local.ToString("MMM d, yyyy");
+    }
+
+    private static SolidColorBrush Freeze(Color color)
+    {
+        var brush = new SolidColorBrush(color);
+        brush.Freeze();
+        return brush;
+    }
+}
+
+internal sealed class ConnectedDeviceRowModel
+{
+    public static readonly Brush OnlineBrush = Freeze(Color.FromRgb(0x1D, 0x7A, 0x55));
+    public static readonly Brush IdleBrush = Freeze(Color.FromRgb(0x9A, 0xA7, 0xB8));
+
+    public string DeviceId { get; init; } = string.Empty;
+    public string Name { get; init; } = string.Empty;
+    public string Subtitle { get; init; } = string.Empty;
+    public string Tooltip { get; init; } = string.Empty;
+    public Brush StatusDotBrush { get; init; } = IdleBrush;
+
+    public static ConnectedDeviceRowModel FromInfo(Backend.Models.ConnectedDeviceInfo info)
+    {
+        var statusText = info.IsOnline ? "Online" : FormatLastSeen(info.LastSeenUtc);
+        var pairedLocal = info.ConnectedAtUtc.ToLocalTime();
+        return new ConnectedDeviceRowModel
+        {
+            DeviceId = info.DeviceId,
+            Name = info.Name,
+            Subtitle = $"{info.IpAddress}  ·  {statusText}",
+            Tooltip = $"{info.Name}\nIP: {info.IpAddress}\nPaired: {pairedLocal:HH:mm}",
+            StatusDotBrush = info.IsOnline ? OnlineBrush : IdleBrush,
+        };
+    }
+
+    public static string FormatLastSeen(DateTimeOffset utcTime)
+    {
+        var elapsed = DateTimeOffset.UtcNow - utcTime;
+        if (elapsed.TotalSeconds < 60) return "Just now";
+        if (elapsed.TotalMinutes < 60) return $"{(int)elapsed.TotalMinutes}m ago";
+        if (elapsed.TotalHours < 24) return $"{(int)elapsed.TotalHours}h ago";
+        return utcTime.ToLocalTime().ToString("MMM d");
     }
 
     private static SolidColorBrush Freeze(Color color)

@@ -33,6 +33,7 @@ public partial class MainWindow : Window
 
     private readonly ObservableCollection<FileRowModel> _receivedItems = [];
     private readonly ObservableCollection<FileRowModel> _sharedItems = [];
+    private readonly ObservableCollection<ConnectedDeviceRowModel> _deviceItems = [];
     private readonly HashSet<string> _removingIds = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly DispatcherTimer _networkTimer;
@@ -62,6 +63,7 @@ public partial class MainWindow : Window
         PortText.Text = $"Port {_port}";
         ReceivedList.ItemsSource = _receivedItems;
         SharedList.ItemsSource = _sharedItems;
+        DevicesList.ItemsSource = _deviceItems;
 
         ClampToWorkArea();
 
@@ -71,6 +73,7 @@ public partial class MainWindow : Window
             RefreshConnectionState();
             RefreshReceivedList();
             RefreshSharedList();
+            RefreshDevicesList();
         };
 
         _copyResetTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1800) };
@@ -83,10 +86,12 @@ public partial class MainWindow : Window
         _storage.UploadSaved += OnUploadSaved;
         _sharedNotifier.Changed += OnSharedFilesChanged;
         _access.CredentialsRotated += OnCredentialsRotated;
+        _access.DevicesChanged += OnDevicesChanged;
 
         RefreshConnectionState();
         RefreshReceivedList();
         RefreshSharedList();
+        RefreshDevicesList();
         _networkTimer.Start();
     }
 
@@ -97,6 +102,7 @@ public partial class MainWindow : Window
         _storage.UploadSaved -= OnUploadSaved;
         _sharedNotifier.Changed -= OnSharedFilesChanged;
         _access.CredentialsRotated -= OnCredentialsRotated;
+        _access.DevicesChanged -= OnDevicesChanged;
     }
 
     private void ClampToWorkArea()
@@ -131,6 +137,26 @@ public partial class MainWindow : Window
     private void OnCredentialsRotated()
     {
         Dispatcher.BeginInvoke(RefreshConnectionState);
+    }
+
+    private void OnDevicesChanged()
+    {
+        Dispatcher.BeginInvoke(RefreshDevicesList);
+    }
+
+    private void RefreshDevicesList()
+    {
+        var devices = _access.ListConnectedDevices();
+        _deviceItems.Clear();
+
+        foreach (var device in devices)
+        {
+            _deviceItems.Add(ConnectedDeviceRowModel.FromInfo(device));
+        }
+
+        DevicesCountText.Text = devices.Count.ToString();
+        DevicesList.Visibility = devices.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        DevicesEmptyText.Visibility = devices.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void RefreshConnectionState()
@@ -237,7 +263,9 @@ public partial class MainWindow : Window
                 file.Size,
                 file.FullPath,
                 file.IsLinked,
-                file.IsMissing));
+                file.IsMissing,
+                file.IsTargeted,
+                file.TargetLabel));
         }
 
         SharedEmptyState.Visibility = _sharedItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -270,6 +298,19 @@ public partial class MainWindow : Window
 
         ClearSharedError();
 
+        IReadOnlyList<Backend.Models.ConnectedDeviceInfo>? targetDevices = null;
+        var connected = _access.ListConnectedDevices();
+        if (connected.Count > 1)
+        {
+            var picker = new ShareTargetDialog(filePaths, connected) { Owner = this };
+            if (picker.ShowDialog() != true)
+            {
+                return;
+            }
+
+            targetDevices = picker.SelectedDevices;
+        }
+
         string? firstError = null;
         var addedAny = false;
 
@@ -277,7 +318,7 @@ public partial class MainWindow : Window
         {
             try
             {
-                _storage.AddSharedFileLink(path);
+                _storage.AddSharedFileLink(path, targetDevices);
                 addedAny = true;
             }
             catch (Exception ex)
@@ -288,6 +329,7 @@ public partial class MainWindow : Window
 
         if (addedAny)
         {
+            // Notify all connected phones so any re-targeted file immediately updates visibility on every phone.
             _sharedNotifier.NotifyChanged();
         }
         else
@@ -352,6 +394,12 @@ public partial class MainWindow : Window
     private void ResetCode_Click(object sender, RoutedEventArgs e)
     {
         _access.RotateCredentials();
+    }
+
+    private void DisconnectDevice_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as Button)?.Tag is not ConnectedDeviceRowModel row) return;
+        _access.RevokeDevice(row.DeviceId);
     }
 
     private void OpenReceivedFile_Click(object sender, RoutedEventArgs e)

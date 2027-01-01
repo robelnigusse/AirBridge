@@ -35,11 +35,11 @@ public class AuthController : ControllerBase
         PairResult result;
         if (!string.IsNullOrWhiteSpace(request.Token))
         {
-            result = _access.TryPairWithToken(request.Token);
+            result = _access.TryPairWithToken(request.Token, HttpContext);
         }
         else if (!string.IsNullOrWhiteSpace(request.Pin))
         {
-            result = _access.TryPairWithPin(request.Pin, AccessControlService.GetClientKey(HttpContext));
+            result = _access.TryPairWithPin(request.Pin, AccessControlService.GetClientKey(HttpContext), HttpContext);
         }
         else
         {

@@ -28,7 +28,13 @@ public sealed class FileStorageService
         "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     };
 
-    private sealed record LinkedSharedFile(string Id, string FullPath, string Name, DateTime AddedUtc);
+    private sealed record LinkedSharedFile(
+        string Id,
+        string FullPath,
+        string Name,
+        DateTime AddedUtc,
+        List<string>? TargetDeviceIds = null,
+        string TargetLabel = "");
 
     private readonly string _sharedDirectory;
     private readonly string _uploadsDirectory;
@@ -71,7 +77,7 @@ public sealed class FileStorageService
         LoadLinkedFiles();
     }
 
-    public IReadOnlyList<FileItem> ListSharedFiles()
+    public IReadOnlyList<FileItem> ListSharedFiles(string? viewerDeviceId = null)
     {
         var entries = new List<(DateTime OrderUtc, FileItem Item)>();
 
@@ -101,6 +107,11 @@ public sealed class FileStorageService
 
         foreach (var linked in GetLinkedFilesSnapshot())
         {
+            if (!CanDeviceAccess(linked, viewerDeviceId))
+            {
+                continue;
+            }
+
             try
             {
                 var info = new FileInfo(linked.FullPath);
@@ -152,6 +163,7 @@ public sealed class FileStorageService
 
         foreach (var linked in GetLinkedFilesSnapshot())
         {
+            var isTargeted = linked.TargetDeviceIds is { Count: > 0 };
             try
             {
                 var info = new FileInfo(linked.FullPath);
@@ -159,13 +171,29 @@ public sealed class FileStorageService
                 var size = exists ? info.Length : 0;
                 entries.Add((
                     linked.AddedUtc,
-                    new DesktopSharedFileItem(linked.Id, linked.Name, size, linked.FullPath, IsLinked: true, IsMissing: !exists)));
+                    new DesktopSharedFileItem(
+                        linked.Id,
+                        linked.Name,
+                        size,
+                        linked.FullPath,
+                        IsLinked: true,
+                        IsMissing: !exists,
+                        IsTargeted: isTargeted,
+                        TargetLabel: linked.TargetLabel)));
             }
             catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
             {
                 entries.Add((
                     linked.AddedUtc,
-                    new DesktopSharedFileItem(linked.Id, linked.Name, 0, linked.FullPath, IsLinked: true, IsMissing: true)));
+                    new DesktopSharedFileItem(
+                        linked.Id,
+                        linked.Name,
+                        0,
+                        linked.FullPath,
+                        IsLinked: true,
+                        IsMissing: true,
+                        IsTargeted: isTargeted,
+                        TargetLabel: linked.TargetLabel)));
             }
         }
 
@@ -176,7 +204,7 @@ public sealed class FileStorageService
             .ToList();
     }
 
-    public FileItem AddSharedFileLink(string sourcePath)
+    public FileItem AddSharedFileLink(string sourcePath, IReadOnlyList<ConnectedDeviceInfo>? targetDevices = null)
     {
         var fullPath = Path.GetFullPath(sourcePath);
         var info = new FileInfo(fullPath);
@@ -185,25 +213,54 @@ public sealed class FileStorageService
             throw new FileNotFoundException("The selected file could not be found.", fullPath);
         }
 
+        List<string>? targetIds = null;
+        var targetLabel = string.Empty;
+        if (targetDevices is { Count: > 0 })
+        {
+            targetIds = targetDevices.Select(device => device.DeviceId).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            targetLabel = targetDevices.Count == 1
+                ? targetDevices[0].Name
+                : $"{targetDevices.Count} phones";
+        }
+
         lock (_linksGate)
         {
             var existing = _linkedFiles.Values.FirstOrDefault(item =>
                 string.Equals(item.FullPath, fullPath, StringComparison.OrdinalIgnoreCase));
             if (existing is not null)
             {
+                _linkedFiles[existing.Id] = existing with
+                {
+                    TargetDeviceIds = targetIds,
+                    TargetLabel = targetLabel,
+                };
+                SaveLinkedFilesLocked();
                 return new FileItem(existing.Id, existing.Name, info.Length);
             }
 
             var id = Guid.NewGuid().ToString("N");
             var name = info.Name;
-            var entry = new LinkedSharedFile(id, fullPath, name, DateTime.UtcNow);
+            var entry = new LinkedSharedFile(id, fullPath, name, DateTime.UtcNow, targetIds, targetLabel);
             _linkedFiles[id] = entry;
             SaveLinkedFilesLocked();
             return new FileItem(id, name, info.Length);
         }
     }
 
-    public SharedFileEntry? GetSharedFile(string id)
+    public IReadOnlyList<string>? GetSharedFileTargets(string id)
+    {
+        lock (_linksGate)
+        {
+            if (_linkedFiles.TryGetValue(id, out var linked) && linked.TargetDeviceIds is { Count: > 0 })
+            {
+                return [.. linked.TargetDeviceIds];
+            }
+        }
+
+        return null;
+    }
+
+    public SharedFileEntry? GetSharedFile(string id, string? viewerDeviceId = null)
     {
         if (!Guid.TryParseExact(id, "N", out _)) return null;
 
@@ -215,6 +272,11 @@ public sealed class FileStorageService
 
         if (linked is not null)
         {
+            if (!CanDeviceAccess(linked, viewerDeviceId))
+            {
+                return null;
+            }
+
             try
             {
                 var info = new FileInfo(linked.FullPath);
@@ -695,12 +757,27 @@ public sealed class FileStorageService
         }
     }
 
+    private static bool CanDeviceAccess(LinkedSharedFile linked, string? viewerDeviceId)
+    {
+        if (viewerDeviceId is null || linked.TargetDeviceIds is null || linked.TargetDeviceIds.Count == 0)
+        {
+            return true;
+        }
+
+        return linked.TargetDeviceIds.Contains(viewerDeviceId, StringComparer.OrdinalIgnoreCase);
+    }
+
     private void SaveLinkedFilesLocked()
     {
         var tempPath = CreateTempPath();
         try
         {
-            var payload = JsonSerializer.Serialize(_linkedFiles.Values.ToList());
+            // Persist only untargeted links; targeted device IDs belong to in-memory pairing sessions.
+            var persistable = _linkedFiles.Values
+                .Where(item => item.TargetDeviceIds is null || item.TargetDeviceIds.Count == 0)
+                .Select(item => item with { TargetDeviceIds = null, TargetLabel = string.Empty })
+                .ToList();
+            var payload = JsonSerializer.Serialize(persistable);
             File.WriteAllText(tempPath, payload, Encoding.UTF8);
             File.Move(tempPath, _linksManifestPath, overwrite: true);
         }

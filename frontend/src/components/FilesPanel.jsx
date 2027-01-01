@@ -72,7 +72,12 @@ export function FilesPanel({
     const handleChanged = () => {
       syncFiles({ showSpinner: false })
     }
+    const handleRevoked = () => {
+      source.close()
+      onUnauthorized?.('This device was disconnected by the PC.')
+    }
     source.addEventListener('files-changed', handleChanged)
+    source.addEventListener('revoked', handleRevoked)
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
@@ -88,11 +93,12 @@ export function FilesPanel({
 
     return () => {
       source.removeEventListener('files-changed', handleChanged)
+      source.removeEventListener('revoked', handleRevoked)
       source.close()
       document.removeEventListener('visibilitychange', handleVisibility)
       window.removeEventListener('focus', handleFocus)
     }
-  }, [syncFiles])
+  }, [onUnauthorized, syncFiles])
 
   useEffect(() => {
     return () => {

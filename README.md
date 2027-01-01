@@ -23,9 +23,9 @@ AirBridge pairs a **native Windows desktop app (WPF + System Tray)** with an emb
 - **Native Windows Desktop App** (`Desktop/`)
   - Clean WPF utility with system tray hosting (closing the window hides it to the tray so transfers keep working).
   - Crisp multi-resolution app icon (`16`–`256 px`) across File Explorer, Taskbar, window, and system tray.
-  - **Connect phone** sidebar with QR code, copyable pairing link, 6-digit pairing code, one-click **Reset** (disconnects paired phones), and automatic network refresh.
+  - **Connect phone** sidebar with QR code, copyable pairing link, 6-digit pairing code, one-click **Reset**, a live **Connected devices** list (`Online` / `Idle` status, OS/browser label, IP, per-device **Disconnect** that immediately kicks the session and aborts active transfers), and automatic network refresh.
   - **Received from phone** inbox (newest first) with **Open**, **Show in Explorer**, **Delete** (with confirmation), **Open folder**, and clickable tray notifications when files arrive while the window is hidden or unfocused.
-  - **Shared with phone** panel with **zero-copy sharing** (links original PC files directly without duplicating them on disk), native **drag-and-drop from File Explorer**, **Add files**, **Show in Explorer**, missing-file detection, and **Remove** (never deletes your original file).
+  - **Shared with phone** panel with **zero-copy sharing** (links original PC files directly without duplicating them on disk), **per-phone targeting** (choose **All connected devices** or specific phone(s) whenever 2+ devices are paired), native **drag-and-drop from File Explorer**, **Add files**, **Show in Explorer**, missing-file detection, and **Remove** (never deletes your original file).
 - **Phone Web UI** (`frontend/`)
   - Auto-pairs via the QR link (`?token=...`, stripped immediately from the address bar) or by entering the **6-digit pairing code**.
   - **Send to this PC** with dedicated **Browse files** (forces the full file manager on Android) and **Photos & videos** pickers, 3-concurrent upload queue, per-file progress, cancel, retry, clear finished, and client-side size validation.

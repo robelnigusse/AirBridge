@@ -104,10 +104,13 @@ export default function App() {
     }
   }, [])
 
-  const handleUnauthorized = useCallback(() => {
-    setPairError('Session expired. Enter the pairing code shown on the PC.')
-    loadConnection({ showLoading: false })
-  }, [loadConnection])
+  const handleUnauthorized = useCallback(
+    (message = 'Session expired. Enter the pairing code shown on the PC.') => {
+      setPairError(message)
+      loadConnection({ showLoading: false })
+    },
+    [loadConnection],
+  )
 
   const handlePaired = useCallback(() => {
     setPairError('')

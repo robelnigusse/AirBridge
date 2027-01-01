@@ -6,4 +6,6 @@ public sealed record DesktopSharedFileItem(
     long Size,
     string FullPath,
     bool IsLinked,
-    bool IsMissing);
+    bool IsMissing,
+    bool IsTargeted = false,
+    string TargetLabel = "");

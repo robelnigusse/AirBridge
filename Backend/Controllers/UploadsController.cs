@@ -21,16 +21,23 @@ public class UploadsController : ControllerBase
     [DisableFormValueModelBinding]
     public async Task<ActionResult<IReadOnlyList<FileItem>>> UploadFiles(CancellationToken cancellationToken)
     {
-        if (!_access.IsAuthenticatedClient(HttpContext))
+        var isHost = _access.IsHostRequest(HttpContext);
+        var session = isHost ? null : _access.GetAuthenticatedSession(HttpContext);
+        if (!isHost && session is null)
         {
             return Unauthorized(new { message = "Pair this device with the PC to send files." });
         }
+
+        using var linked = session is not null
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, session.RevocationCts.Token)
+            : null;
+        var effectiveToken = linked?.Token ?? cancellationToken;
 
         var saved = await MultipartUploadHelper.ReadFilesAsync(
             Request,
             AirBridgeServer.MaxUploadBytes,
             (fileName, stream, maxBytes, ct) => _storage.SaveUploadAsync(fileName, stream, maxBytes, ct),
-            cancellationToken);
+            effectiveToken);
 
         if (saved.Count == 0)
         {

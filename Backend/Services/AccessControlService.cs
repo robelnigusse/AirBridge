@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using AirBridge.Backend.Models;
 
 namespace AirBridge.Backend.Services;
 
@@ -16,6 +17,61 @@ public enum PairFailureReason
 
 public sealed record PairResult(bool Succeeded, string? SessionId, PairFailureReason FailureReason, TimeSpan? RetryAfter = null);
 
+public sealed class ConnectedDeviceSession
+{
+    private long _lastSeenTicks;
+    private int _activeStreams;
+
+    public ConnectedDeviceSession(string sessionId, string deviceId, string name, string ipAddress, DateTimeOffset now, DateTimeOffset expiresAt)
+    {
+        SessionId = sessionId;
+        DeviceId = deviceId;
+        Name = name;
+        IpAddress = ipAddress;
+        ConnectedAtUtc = now;
+        ExpiresAtUtc = expiresAt;
+        _lastSeenTicks = now.UtcTicks;
+        RevocationCts = new CancellationTokenSource();
+    }
+
+    public string SessionId { get; }
+    public string DeviceId { get; }
+    public string Name { get; }
+    public string IpAddress { get; }
+    public DateTimeOffset ConnectedAtUtc { get; }
+    public DateTimeOffset ExpiresAtUtc { get; }
+    public CancellationTokenSource RevocationCts { get; }
+
+    public DateTimeOffset LastSeenUtc => new(Interlocked.Read(ref _lastSeenTicks), TimeSpan.Zero);
+    public bool IsOnline => Volatile.Read(ref _activeStreams) > 0;
+    public bool IsRevoked => RevocationCts.IsCancellationRequested;
+
+    public void Touch(DateTimeOffset now)
+    {
+        Interlocked.Exchange(ref _lastSeenTicks, now.UtcTicks);
+    }
+
+    public bool IncrementStreams()
+    {
+        Touch(DateTimeOffset.UtcNow);
+        return Interlocked.Increment(ref _activeStreams) == 1;
+    }
+
+    public bool DecrementStreams()
+    {
+        Touch(DateTimeOffset.UtcNow);
+        return Interlocked.Decrement(ref _activeStreams) == 0;
+    }
+
+    public ConnectedDeviceInfo ToInfo() => new(
+        DeviceId,
+        Name,
+        IpAddress,
+        ConnectedAtUtc,
+        LastSeenUtc,
+        IsOnline);
+}
+
 public sealed class AccessControlService
 {
     public const string SessionCookieName = "airbridge_session";
@@ -27,7 +83,7 @@ public sealed class AccessControlService
     private const int MaxSessions = 64;
 
     private readonly object _credentialGate = new();
-    private readonly ConcurrentDictionary<string, DateTimeOffset> _sessions = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ConnectedDeviceSession> _sessions = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, List<DateTimeOffset>> _failedPinAttempts = new(StringComparer.Ordinal);
 
     private byte[] _tokenBytes = [];
@@ -36,6 +92,7 @@ public sealed class AccessControlService
     private string _pin = string.Empty;
 
     public event Action? CredentialsRotated;
+    public event Action? DevicesChanged;
 
     public AccessControlService()
     {
@@ -64,10 +121,58 @@ public sealed class AccessControlService
             _pinBytes = Encoding.UTF8.GetBytes(pin);
         }
 
-        _sessions.Clear();
+        var hadSessions = false;
+        foreach (var pair in _sessions.ToArray())
+        {
+            if (_sessions.TryRemove(pair.Key, out var removed))
+            {
+                hadSessions = true;
+                CancelSafely(removed.RevocationCts);
+            }
+        }
+
         _failedPinAttempts.Clear();
         CredentialsRotated?.Invoke();
+        if (hadSessions)
+        {
+            DevicesChanged?.Invoke();
+        }
+
         return new PairingCredentials(token, pin);
+    }
+
+    public IReadOnlyList<ConnectedDeviceInfo> ListConnectedDevices()
+    {
+        PruneExpiredSessions();
+        return _sessions.Values
+            .Where(session => !session.IsRevoked)
+            .OrderByDescending(session => session.IsOnline)
+            .ThenByDescending(session => session.LastSeenUtc)
+            .Select(session => session.ToInfo())
+            .ToList();
+    }
+
+    public bool RevokeDevice(string deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId)) return false;
+
+        var target = _sessions.Values.FirstOrDefault(session =>
+            string.Equals(session.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase));
+        if (target is null) return false;
+
+        if (!_sessions.TryRemove(target.SessionId, out var removed))
+        {
+            return false;
+        }
+
+        CancelSafely(removed.RevocationCts);
+        DevicesChanged?.Invoke();
+        return true;
+    }
+
+    public void NotifyDeviceActivity()
+    {
+        DevicesChanged?.Invoke();
     }
 
     public bool IsHostRequest(HttpContext context)
@@ -120,34 +225,43 @@ public sealed class AccessControlService
         return string.Equals(request.Headers[RequestHeaderName].ToString(), "1", StringComparison.Ordinal);
     }
 
-    public bool IsAuthenticatedClient(HttpContext context)
+    public ConnectedDeviceSession? GetAuthenticatedSession(HttpContext context)
     {
         if (IsHostRequest(context))
         {
-            return true;
+            return null;
         }
 
         if (!context.Request.Cookies.TryGetValue(SessionCookieName, out var sessionId) ||
             string.IsNullOrWhiteSpace(sessionId))
         {
-            return false;
+            return null;
         }
 
-        if (!_sessions.TryGetValue(sessionId, out var expiresAt))
+        if (!_sessions.TryGetValue(sessionId, out var session))
         {
-            return false;
+            return null;
         }
 
-        if (expiresAt <= DateTimeOffset.UtcNow)
+        var now = DateTimeOffset.UtcNow;
+        if (session.IsRevoked || session.ExpiresAtUtc <= now)
         {
             _sessions.TryRemove(sessionId, out _);
-            return false;
+            CancelSafely(session.RevocationCts);
+            DevicesChanged?.Invoke();
+            return null;
         }
 
-        return true;
+        session.Touch(now);
+        return session;
     }
 
-    public PairResult TryPairWithToken(string? suppliedToken)
+    public bool IsAuthenticatedClient(HttpContext context)
+    {
+        return IsHostRequest(context) || GetAuthenticatedSession(context) is not null;
+    }
+
+    public PairResult TryPairWithToken(string? suppliedToken, HttpContext context)
     {
         if (string.IsNullOrWhiteSpace(suppliedToken))
         {
@@ -166,10 +280,10 @@ public sealed class AccessControlService
             return new PairResult(false, null, PairFailureReason.InvalidCredentials);
         }
 
-        return new PairResult(true, IssueSession(), PairFailureReason.None);
+        return new PairResult(true, IssueSession(context), PairFailureReason.None);
     }
 
-    public PairResult TryPairWithPin(string? suppliedPin, string clientKey)
+    public PairResult TryPairWithPin(string? suppliedPin, string clientKey, HttpContext context)
     {
         var now = DateTimeOffset.UtcNow;
         var retryAfter = CheckPinRateLimit(clientKey, now);
@@ -194,7 +308,7 @@ public sealed class AccessControlService
         }
 
         _failedPinAttempts.TryRemove(clientKey, out _);
-        return new PairResult(true, IssueSession(), PairFailureReason.None);
+        return new PairResult(true, IssueSession(context), PairFailureReason.None);
     }
 
     public void SetSessionCookie(HttpResponse response, string sessionId)
@@ -227,33 +341,97 @@ public sealed class AccessControlService
         return IPAddress.TryParse(trimmed, out var ip) && IPAddress.IsLoopback(ip);
     }
 
-    private string IssueSession()
+    public static string DescribeDevice(string? userAgent)
+    {
+        if (string.IsNullOrWhiteSpace(userAgent))
+        {
+            return "Unknown device";
+        }
+
+        var ua = userAgent;
+
+        var os = ua switch
+        {
+            _ when Contains(ua, "iPad") => "iPad",
+            _ when Contains(ua, "iPhone") => "iPhone",
+            _ when Contains(ua, "Android") => "Android",
+            _ when Contains(ua, "Windows") => "Windows",
+            _ when Contains(ua, "Macintosh") || Contains(ua, "Mac OS X") => "macOS",
+            _ when Contains(ua, "CrOS") => "ChromeOS",
+            _ when Contains(ua, "Linux") => "Linux",
+            _ => string.Empty,
+        };
+
+        var browser = ua switch
+        {
+            _ when Contains(ua, "SamsungBrowser/") => "Samsung Internet",
+            _ when Contains(ua, "Edg/") || Contains(ua, "EdgA/") || Contains(ua, "EdgiOS/") => "Edge",
+            _ when Contains(ua, "OPR/") || Contains(ua, "OPT/") => "Opera",
+            _ when Contains(ua, "CriOS/") => "Chrome",
+            _ when Contains(ua, "FxiOS/") || Contains(ua, "Firefox/") => "Firefox",
+            _ when Contains(ua, "Chrome/") && !Contains(ua, "Chromium") => "Chrome",
+            _ when Contains(ua, "Chromium") => "Chromium",
+            _ when Contains(ua, "Safari/") => "Safari",
+            _ => string.Empty,
+        };
+
+        if (os.Length > 0 && browser.Length > 0) return $"{os} · {browser}";
+        if (os.Length > 0) return os;
+        if (browser.Length > 0) return browser;
+        return "Browser device";
+    }
+
+    private string IssueSession(HttpContext context)
     {
         PruneExpiredSessions();
 
         if (_sessions.Count >= MaxSessions)
         {
-            var oldest = _sessions.OrderBy(pair => pair.Value).FirstOrDefault();
-            if (!string.IsNullOrEmpty(oldest.Key))
+            var oldest = _sessions.Values.OrderBy(session => session.LastSeenUtc).FirstOrDefault();
+            if (oldest is not null && _sessions.TryRemove(oldest.SessionId, out var evicted))
             {
-                _sessions.TryRemove(oldest.Key, out _);
+                CancelSafely(evicted.RevocationCts);
             }
         }
 
+        var now = DateTimeOffset.UtcNow;
         var sessionId = ToBase64Url(RandomNumberGenerator.GetBytes(32));
-        _sessions[sessionId] = DateTimeOffset.UtcNow.Add(SessionLifetime);
+        var deviceId = Guid.NewGuid().ToString("N");
+        var ipAddress = GetClientKey(context);
+        var deviceName = DescribeDevice(context.Request.Headers.UserAgent.ToString());
+
+        var session = new ConnectedDeviceSession(
+            sessionId,
+            deviceId,
+            deviceName,
+            ipAddress,
+            now,
+            now.Add(SessionLifetime));
+
+        _sessions[sessionId] = session;
+        DevicesChanged?.Invoke();
         return sessionId;
     }
 
     private void PruneExpiredSessions()
     {
         var now = DateTimeOffset.UtcNow;
-        foreach (var pair in _sessions)
+        var removedAny = false;
+        foreach (var pair in _sessions.ToArray())
         {
-            if (pair.Value <= now)
+            if (pair.Value.IsRevoked || pair.Value.ExpiresAtUtc <= now)
             {
-                _sessions.TryRemove(pair.Key, out _);
+                if (_sessions.TryRemove(pair.Key, out var removed))
+                {
+                    removedAny = true;
+                    CancelSafely(removed.RevocationCts);
+                }
             }
+        }
+
+        if (removedAny)
+        {
+            DevicesChanged?.Invoke();
         }
     }
 
@@ -285,6 +463,26 @@ public sealed class AccessControlService
         {
             attempts.RemoveAll(timestamp => now - timestamp > PinAttemptWindow);
             attempts.Add(now);
+        }
+    }
+
+    private static bool Contains(string text, string value)
+    {
+        return text.Contains(value, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void CancelSafely(CancellationTokenSource cts)
+    {
+        try
+        {
+            if (!cts.IsCancellationRequested)
+            {
+                cts.Cancel();
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already disposed.
         }
     }
 

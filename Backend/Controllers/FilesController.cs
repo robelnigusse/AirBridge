@@ -28,18 +28,22 @@ public class FilesController : ControllerBase
     [HttpGet]
     public ActionResult<IReadOnlyList<FileItem>> GetSharedFiles()
     {
-        if (!_access.IsAuthenticatedClient(HttpContext))
+        var isHost = _access.IsHostRequest(HttpContext);
+        var session = isHost ? null : _access.GetAuthenticatedSession(HttpContext);
+        if (!isHost && session is null)
         {
             return Unauthorized(new { message = "Pair this device with the PC to view shared files." });
         }
 
-        return Ok(_storage.ListSharedFiles());
+        return Ok(_storage.ListSharedFiles(session?.DeviceId));
     }
 
     [HttpGet("events")]
     public async Task StreamChanges()
     {
-        if (!_access.IsAuthenticatedClient(HttpContext))
+        var isHost = _access.IsHostRequest(HttpContext);
+        var session = isHost ? null : _access.GetAuthenticatedSession(HttpContext);
+        if (!isHost && session is null)
         {
             Response.StatusCode = StatusCodes.Status401Unauthorized;
             await Response.WriteAsJsonAsync(new { message = "Pair this device with the PC first." });
@@ -50,10 +54,18 @@ public class FilesController : ControllerBase
         Response.Headers.CacheControl = "no-cache";
         Response.Headers["X-Accel-Buffering"] = "no";
 
-        var (subscriptionId, reader) = _notifier.Subscribe();
+        var becameOnline = session?.IncrementStreams() ?? false;
+        if (becameOnline)
+        {
+            _access.NotifyDeviceActivity();
+        }
+
+        var revocationToken = session?.RevocationCts.Token ?? CancellationToken.None;
+        var (subscriptionId, reader) = _notifier.Subscribe(session?.DeviceId);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(
             HttpContext.RequestAborted,
-            _lifetime.ApplicationStopping);
+            _lifetime.ApplicationStopping,
+            revocationToken);
         var ct = linked.Token;
 
         try
@@ -86,6 +98,7 @@ public class FilesController : ControllerBase
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
+                    session?.Touch(DateTimeOffset.UtcNow);
                     await Response.WriteAsync(": ping\n\n", ct);
                     await Response.Body.FlushAsync(ct);
                 }
@@ -93,11 +106,33 @@ public class FilesController : ControllerBase
         }
         catch (OperationCanceledException)
         {
-            // Client disconnected or server is shutting down.
+            if (revocationToken.IsCancellationRequested &&
+                !HttpContext.RequestAborted.IsCancellationRequested &&
+                !_lifetime.ApplicationStopping.IsCancellationRequested)
+            {
+                try
+                {
+                    using var writeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                    await Response.WriteAsync("event: revoked\ndata: disconnected\n\n", writeTimeout.Token);
+                    await Response.Body.FlushAsync(writeTimeout.Token);
+                }
+                catch
+                {
+                    // Best-effort revocation notice.
+                }
+            }
         }
         finally
         {
             _notifier.Unsubscribe(subscriptionId);
+            if (session is not null)
+            {
+                var wentOffline = session.DecrementStreams();
+                if (wentOffline)
+                {
+                    _access.NotifyDeviceActivity();
+                }
+            }
         }
     }
 
@@ -137,11 +172,12 @@ public class FilesController : ControllerBase
                 : Unauthorized(new { message = "Only the host PC can remove shared files." });
         }
 
+        var targets = _storage.GetSharedFileTargets(id);
         var result = _storage.DeleteSharedFile(id);
         switch (result)
         {
             case DeleteFileResult.Deleted:
-                _notifier.NotifyChanged();
+                _notifier.NotifyChanged(targets);
                 return NoContent();
             case DeleteFileResult.InUse:
                 return Conflict(new { message = "That file is currently being downloaded. Try again in a moment." });
@@ -153,13 +189,21 @@ public class FilesController : ControllerBase
     [HttpGet("{id}/download")]
     public IActionResult DownloadSharedFile(string id)
     {
-        if (!_access.IsAuthenticatedClient(HttpContext))
+        var isHost = _access.IsHostRequest(HttpContext);
+        var session = isHost ? null : _access.GetAuthenticatedSession(HttpContext);
+        if (!isHost && session is null)
         {
             return Unauthorized(new { message = "Pair this device with the PC to download files." });
         }
 
-        var entry = _storage.GetSharedFile(id);
+        var entry = _storage.GetSharedFile(id, session?.DeviceId);
         if (entry is null) return NotFound(new { message = "That file is no longer shared." });
+
+        if (session is not null)
+        {
+            var registration = session.RevocationCts.Token.Register(() => HttpContext.Abort());
+            HttpContext.Response.RegisterForDispose(registration);
+        }
 
         return PhysicalFile(
             entry.FullPath,
